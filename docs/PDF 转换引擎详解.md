@@ -485,6 +485,339 @@ PdfADocument pdfDoc = new PdfADocument(writer,
    - XSS 防护
    - 模板沙箱隔离
 
+## 引擎部署方式详解
+
+### 部署类型对比
+
+| 引擎 | 类型 | 部署方式 | 资源占用 | 扩展性 | 运维难度 |
+|------|------|----------|----------|--------|----------|
+| Flying-Saucer | SDK | JAR 依赖 | 低（50MB） | 垂直扩展 | 简单 |
+| OpenHtmlToPdf | SDK | JAR 依赖 | 中（100MB） | 垂直扩展 | 简单 |
+| iText | SDK | JAR 依赖 | 中（100MB） | 垂直扩展 | 简单 |
+| Chrome/Puppeteer | 独立服务 | Node.js + Chrome | 高（500MB/实例） | 水平扩展 | 复杂 |
+
+### SDK 类型引擎（嵌入式集成）
+
+#### Flying-Saucer、OpenHtmlToPdf、iText
+这三个引擎都是 **纯 SDK 形式**，可以直接作为依赖库集成到 Java 应用中。
+
+**集成方式：**
+```xml
+<!-- Maven 依赖示例 -->
+<dependencies>
+    <!-- Flying-Saucer -->
+    <dependency>
+        <groupId>org.xhtmlrenderer</groupId>
+        <artifactId>flying-saucer-pdf</artifactId>
+        <version>9.1.22</version>
+    </dependency>
+    
+    <!-- OpenHtmlToPdf -->
+    <dependency>
+        <groupId>com.openhtmltopdf</groupId>
+        <artifactId>openhtmltopdf-core</artifactId>
+        <version>1.0.10</version>
+    </dependency>
+    
+    <!-- iText（注意许可证） -->
+    <dependency>
+        <groupId>com.itextpdf</groupId>
+        <artifactId>itext7-core</artifactId>
+        <version>7.2.5</version>
+    </dependency>
+</dependencies>
+```
+
+**优点：**
+- ✅ 部署简单，无需额外服务
+- ✅ 调用延迟低，无网络开销
+- ✅ 易于调试和维护
+- ✅ 资源共享，成本低
+
+**缺点：**
+- ❌ 占用主应用资源
+- ❌ 可能影响主应用稳定性
+- ❌ 扩展需要重启应用
+- ❌ 难以独立优化
+
+### 独立服务类型引擎
+
+#### Chrome/Puppeteer
+需要 **单独部署为独立服务**，通过 HTTP API 调用。
+
+**部署架构：**
+```
+┌──────────────┐      HTTP/RPC      ┌─────────────────┐
+│   主应用     │ ──────────────────> │  Chrome Service │
+│  (Java/.NET) │                     │  (Node.js)      │
+└──────────────┘                     └─────────────────┘
+                                             │
+                                             ▼
+                                     ┌───────────────┐
+                                     │ Headless      │
+                                     │ Chrome        │
+                                     └───────────────┘
+```
+
+**服务端实现示例：**
+```javascript
+// chrome-service/server.js
+const express = require('express');
+const puppeteer = require('puppeteer');
+
+const app = express();
+let browser;
+
+// 启动时创建浏览器实例池
+async function initBrowser() {
+    browser = await puppeteer.launch({
+        headless: true,
+        args: [
+            '--no-sandbox',
+            '--disable-setuid-sandbox',
+            '--disable-dev-shm-usage'
+        ]
+    });
+}
+
+app.post('/convert', async (req, res) => {
+    const page = await browser.newPage();
+    try {
+        await page.setContent(req.body.html);
+        const pdf = await page.pdf({
+            format: 'A4',
+            printBackground: true
+        });
+        res.type('application/pdf').send(pdf);
+    } finally {
+        await page.close();
+    }
+});
+
+initBrowser().then(() => {
+    app.listen(3000);
+});
+```
+
+**Docker 部署：**
+```dockerfile
+FROM node:18-slim
+
+# 安装 Chrome 依赖
+RUN apt-get update && apt-get install -y \
+    chromium \
+    fonts-ipafont-gothic \
+    fonts-wqy-zenhei \
+    --no-install-recommends
+
+ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
+ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium
+
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci --only=production
+COPY . .
+
+EXPOSE 3000
+CMD ["node", "server.js"]
+```
+
+**优点：**
+- ✅ 资源隔离，不影响主应用
+- ✅ 可独立扩展和优化
+- ✅ 支持水平扩展
+- ✅ 故障隔离
+
+**缺点：**
+- ❌ 需要额外运维
+- ❌ 网络延迟
+- ❌ 部署复杂
+- ❌ 资源消耗大
+
+## 推荐部署方案
+
+### 方案一：小型项目（< 1000 次/天）
+**全 SDK 方案**
+```
+应用服务器
+├── 主应用
+├── Flying-Saucer SDK
+├── OpenHtmlToPdf SDK
+└── iText SDK
+```
+- 所有引擎作为 SDK 集成
+- 单服务器部署
+- 适合资源有限的场景
+
+### 方案二：中型项目（1000-10000 次/天）
+**混合部署方案**
+```
+应用服务器                     Chrome 服务器
+├── 主应用                     ├── Node.js
+├── Flying-Saucer SDK   HTTP   ├── Puppeteer
+├── OpenHtmlToPdf SDK  ────>   └── Chrome
+└── iText SDK
+```
+- 轻量级引擎使用 SDK
+- Chrome 独立部署
+- 平衡性能和成本
+
+### 方案三：大型项目（> 10000 次/天）
+**完全微服务化**
+```
+           API Gateway
+                │
+    ┌───────────┼───────────┐
+    │           │           │
+Flying-Saucer  Chrome    iText
+  Service     Service   Service
+    │           │           │
+  [K8s Pod]  [K8s Pod]  [K8s Pod]
+  (1-5 副本)  (5-20 副本) (1-5 副本)
+```
+- 每个引擎独立服务
+- Kubernetes 管理
+- 自动扩缩容
+- 高可用保证
+
+### Docker Compose 示例（混合部署）
+```yaml
+version: '3.8'
+
+services:
+  # 主应用（包含 SDK 引擎）
+  app:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      - PDF_CHROME_SERVICE_URL=http://chrome:3000
+    depends_on:
+      - chrome
+
+  # Chrome 转换服务
+  chrome:
+    image: browserless/chrome:latest
+    ports:
+      - "3000:3000"
+    environment:
+      - MAX_CONCURRENT_SESSIONS=10
+      - CONNECTION_TIMEOUT=60000
+      - MAX_QUEUE_LENGTH=100
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+        reservations:
+          memory: 1G
+
+  # Redis 缓存（可选）
+  redis:
+    image: redis:alpine
+    ports:
+      - "6379:6379"
+```
+
+### Kubernetes 部署示例
+```yaml
+# chrome-service-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: chrome-service
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: chrome-service
+  template:
+    metadata:
+      labels:
+        app: chrome-service
+    spec:
+      containers:
+      - name: chrome
+        image: browserless/chrome:latest
+        ports:
+        - containerPort: 3000
+        resources:
+          requests:
+            memory: "1Gi"
+            cpu: "500m"
+          limits:
+            memory: "2Gi"
+            cpu: "1000m"
+        env:
+        - name: MAX_CONCURRENT_SESSIONS
+          value: "10"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: chrome-service
+spec:
+  selector:
+    app: chrome-service
+  ports:
+  - port: 3000
+    targetPort: 3000
+  type: ClusterIP
+---
+# HPA 自动扩缩容
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: chrome-service-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: chrome-service
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
+  - type: Resource
+    resource:
+      name: memory
+      target:
+        type: Utilization
+        averageUtilization: 80
+```
+
+## 成本分析
+
+### SDK 模式成本
+| 项目 | 成本 |
+|------|------|
+| 服务器升级 | +20% CPU/内存 |
+| 运维成本 | 低 |
+| 开发成本 | 低 |
+| 网络成本 | 无 |
+| **总体成本** | **低** |
+
+### 独立服务模式成本
+| 项目 | 成本 |
+|------|------|
+| Chrome 服务器 | 2-4 核 CPU, 4-8GB 内存 |
+| 运维成本 | 高（需要监控、日志、备份） |
+| 开发成本 | 中（需要 API 开发） |
+| 网络成本 | 有（API 调用） |
+| **总体成本** | **中-高** |
+
+## 性能对比
+
+| 部署方式 | 响应时间 | 并发能力 | 资源利用率 | 故障影响 |
+|----------|----------|----------|------------|----------|
+| SDK 集成 | 最快（<100ms） | 受限于主应用 | 高 | 影响主应用 |
+| 独立服务 | 较慢（+50-200ms） | 可独立扩展 | 中 | 隔离 |
+| 微服务化 | 慢（+100-500ms） | 无限扩展 | 低 | 完全隔离 |
+
 ## 总结
 
 选择合适的 PDF 转换引擎需要综合考虑：
@@ -494,11 +827,18 @@ PdfADocument pdfDoc = new PdfADocument(writer,
 3. **质量要求**：输出质量、格式兼容性、还原度
 4. **成本因素**：开源 vs 商业许可、运维成本
 5. **技术栈**：团队技术能力、现有系统集成
+6. **部署方式**：SDK 集成 vs 独立服务，根据项目规模选择
+
+**部署建议：**
+- **SDK 引擎**（Flying-Saucer、OpenHtmlToPdf、iText）：直接集成，适合中小规模
+- **独立服务**（Chrome/Puppeteer）：单独部署，适合需要 JavaScript 支持的场景
+- **混合方案**：结合两者优势，是多数项目的最佳选择
 
 建议采用多引擎策略，根据不同场景自动选择最优引擎，既保证质量又优化性能。
 
 ---
 
-**文档版本**：v1.0  
+**文档版本**：v1.1  
 **创建日期**：2024年12月19日  
+**最后更新**：2024年12月19日（添加部署方式详解）  
 **维护团队**：技术架构组
